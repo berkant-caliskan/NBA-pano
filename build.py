@@ -1,29 +1,47 @@
-import pandas as pd, numpy as np, json, math, datetime as dt, sys
+import pandas as pd, numpy as np, json, math, datetime as dt, sys, traceback
 from collections import defaultdict
 import os, subprocess, re, unicodedata
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OUT_JSON = os.path.join(BASE_DIR, 'data.json')
 D = '/tmp/nbadata/'
 os.makedirs(D, exist_ok=True)
 
+def write_fallback_json(status, warning, err_msg=None):
+    existing = {}
+    if os.path.exists(OUT_JSON):
+        try:
+            with open(OUT_JSON, 'r', encoding='utf-8') as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+    existing.setdefault('asof', dt.date.today().isoformat())
+    existing.setdefault('games', [])
+    existing.setdefault('teams', {})
+    existing.setdefault('players', {})
+    existing.setdefault('meet', [])
+    existing.setdefault('K', {})
+    existing.setdefault('cal', [])
+    existing.setdefault('ntest', 0)
+    existing.setdefault('testfrom', None)
+    existing.setdefault('mbt', [])
+    existing.setdefault('mate', None)
+    existing.setdefault('W', 0.2)
+    existing.setdefault('alt', [0.0, 0.0, 0])
+    existing.setdefault('mbt_from', None)
+    existing.setdefault('model_only_stats', {'n': 0, 'winrate': None, 'brier': None, 'logloss': None})
+    existing.setdefault('coupon_backtest', {'coupons': 0, 'winrate': None, 'roi': None, 'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50'})
+    existing.setdefault('report', 'Yedek mod')
+    existing['odds_status'] = status
+    existing['odds_warning'] = warning
+    if err_msg:
+        existing['build_error'] = err_msg[:500]
+    existing['built'] = dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M')
+    with open(OUT_JSON, 'w', encoding='utf-8') as f:
+        json.dump(existing, f, separators=(',', ':'), ensure_ascii=False)
+
 def get(url, name):
     subprocess.run(['curl', '-sSfL', '-m', '200', '-o', D + name, url], check=True)
-
-SD = 'https://github.com/sportsdataverse/sportsdataverse-data/releases/download/'
-IF = 'https://raw.githubusercontent.com/skilzzzzz123-netizen/nba-injury-feed/main/'
-
-for tag, f in [
-    ('espn_nba_player_boxscores', 'player_box_2027.csv'),
-    ('espn_nba_player_boxscores', 'player_box_2026.csv'),
-    ('espn_nba_team_boxscores', 'team_box_2027.csv'),
-    ('espn_nba_schedules', 'nba_schedule_2027.csv'),
-]:
-    get(SD + tag + '/' + f, f)
-
-get(IF + 'attempts.csv', 'attempts.csv')
-try:
-    get(IF + 'props/snapshots.csv', 'props.csv')
-except Exception:
-    open(D + 'props.csv', 'w').write('state,over_line,under_line,over_odds,under_odds,fetched_utc,fetched_et,player,market,over_book,under_book\n')
 
 def norm(x):
     return re.sub(r'[^a-z]', '', unicodedata.normalize('NFKD', str(x)).encode('ascii', 'ignore').decode().lower())
@@ -31,471 +49,509 @@ def norm(x):
 def nm(x):
     return re.sub(r'(jr|sr|iii|ii|iv)$', '', norm(x))
 
-def load(y):
-    d = pd.read_csv(D + f'player_box_{y}.csv', low_memory=False)
-    d = d[d.season_type.isin([2, 3, 5])]
-    d = d[d.team_abbreviation.notna()]
-    return d
+def main():
+    SD = 'https://github.com/sportsdataverse/sportsdataverse-data/releases/download/'
+    IF = 'https://raw.githubusercontent.com/skilzzzzz123-netizen/nba-injury-feed/main/'
 
-p26, p27 = load(2026), load(2027)
-sch = pd.read_csv(D + 'nba_schedule_2027.csv', low_memory=False)
-NBA = set(sch[sch.season_type == 2].home_abbreviation) & set(sch[sch.season_type == 2].away_abbreviation)
-p26 = p26[p26.team_abbreviation.isin(NBA)]
-p27 = p27[p27.team_abbreviation.isin(NBA)]
+    for tag, f in [
+        ('espn_nba_player_boxscores', 'player_box_2027.csv'),
+        ('espn_nba_player_boxscores', 'player_box_2026.csv'),
+        ('espn_nba_team_boxscores', 'team_box_2027.csv'),
+        ('espn_nba_schedules', 'nba_schedule_2027.csv'),
+    ]:
+        get(SD + tag + '/' + f, f)
 
-KEYS = ['pts', 'reb', 'ast', 'tpm', 'stl', 'blk', 'tov']
-COLS = ['points', 'rebounds', 'assists', 'three_point_field_goals_made', 'steals', 'blocks', 'turnovers']
-MK = {'pts': [0], 'reb': [1], 'ast': [2], 'tpm': [3], 'pra': [0, 1, 2], 'pr': [0, 1], 'pa': [0, 2], 'ra': [1, 2], 'stl': [4], 'blk': [5], 'sb': [4, 5], 'tov': [6]}
+    try:
+        get(IF + 'attempts.csv', 'attempts.csv')
+    except Exception:
+        open(D + 'attempts.csv', 'w').write('url,status,saved\n')
 
-def rows(d, season):
-    out = []
-    for r in d.itertuples():
-        m = r.minutes
-        if str(r.did_not_play).lower() == 'true' or not (m == m) or m <= 0:
-            continue
-        v = [getattr(r, c) for c in COLS]
-        if any(x != x for x in v):
-            continue
-        pos = str(r.athlete_position_abbreviation)
-        pos = 'G' if 'G' in pos else ('C' if pos == 'C' else 'F')
-        out.append(dict(
-            id=int(r.athlete_id), name=r.athlete_display_name, pos=pos,
-            team=r.team_abbreviation, opp=r.opponent_team_abbreviation,
-            home=int(r.home_away == 'home'), date=str(r.game_date)[:10],
-            min=float(m), v=np.array(v, float), gid=int(r.game_id),
-            season=season, start=str(r.starter).lower() == 'true'
-        ))
-    return sorted(out, key=lambda x: x['date'])
+    try:
+        get(IF + 'props/snapshots.csv', 'props.csv')
+    except Exception:
+        open(D + 'props.csv', 'w').write('state,over_line,under_line,over_odds,under_odds,fetched_utc,fetched_et,player,market,over_book,under_book\n')
 
-R26, R27 = rows(p26, 26), rows(p27, 27)
+    def load(y):
+        d = pd.read_csv(D + f'player_box_{y}.csv', low_memory=False)
+        d = d[d.season_type.isin([2, 3, 5])]
+        d = d[d.team_abbreviation.notna()]
+        return d
 
-def day(s):
-    return dt.date.fromisoformat(s)
+    p26, p27 = load(2026), load(2027)
+    sch = pd.read_csv(D + 'nba_schedule_2027.csv', low_memory=False)
+    NBA = set(sch[sch.season_type == 2].home_abbreviation) & set(sch[sch.season_type == 2].away_abbreviation)
+    p26 = p26[p26.team_abbreviation.isin(NBA)]
+    p27 = p27[p27.team_abbreviation.isin(NBA)]
 
-def effects(R):
-    by = defaultdict(list)
-    for r in R:
-        by[r['id']].append(r)
-    agg = defaultdict(lambda: [0, 0])
-    for L in by.values():
-        if len(L) < 20:
-            continue
-        tot = sum(x['v'] for x in L)
-        mins = sum(x['min'] for x in L)
-        prev = None
-        for x in L:
-            exp = tot / mins * x['min']
-            keys = ['H' if x['home'] else 'A']
-            if prev and (day(x['date']) - day(prev)).days == 1:
-                keys.append('B')
-            prev = x['date']
-            for k in keys:
-                agg[k][0] = agg[k][0] + x['v']
-                agg[k][1] = agg[k][1] + exp
-    return {k: np.clip(a / b, 0.9, 1.1) for k, (a, b) in agg.items()}
+    KEYS = ['pts', 'reb', 'ast', 'tpm', 'stl', 'blk', 'tov']
+    COLS = ['points', 'rebounds', 'assists', 'three_point_field_goals_made', 'steals', 'blocks', 'turnovers']
+    MK = {'pts': [0], 'reb': [1], 'ast': [2], 'tpm': [3], 'pra': [0, 1, 2], 'pr': [0, 1], 'pa': [0, 2], 'ra': [1, 2], 'stl': [4], 'blk': [5], 'sb': [4, 5], 'tov': [6]}
 
-EFF = effects(R26)
-prior = {}
-tmp = defaultdict(lambda: [0, 0, 0])
-posr = defaultdict(lambda: [0, 0])
-for r in R26:
-    t = tmp[r['id']]
-    t[0] = t[0] + r['v']
-    t[1] += r['min']
-    t[2] += 1
-    posr[r['pos']][0] = posr[r['pos']][0] + r['v']
-    posr[r['pos']][1] += r['min']
-for i, (a, m, n) in tmp.items():
-    if m >= 200:
-        prior[i] = a / m
-POS = {k: a / m for k, (a, m) in posr.items()}
-h2h = defaultdict(list)
-for r in R26:
-    h2h[(r['id'], r['opp'])].append(r)
+    def rows(d, season):
+        out = []
+        for r in d.itertuples():
+            m = r.minutes
+            if str(r.did_not_play).lower() == 'true' or not (m == m) or m <= 0:
+                continue
+            v = [getattr(r, c) for c in COLS]
+            if any(x != x for x in v):
+                continue
+            pos = str(r.athlete_position_abbreviation)
+            pos = 'G' if 'G' in pos else ('C' if pos == 'C' else 'F')
+            out.append(dict(
+                id=int(r.athlete_id), name=r.athlete_display_name, pos=pos,
+                team=r.team_abbreviation, opp=r.opponent_team_abbreviation,
+                home=int(r.home_away == 'home'), date=str(r.game_date)[:10],
+                min=float(m), v=np.array(v, float), gid=int(r.game_id),
+                season=season, start=str(r.starter).lower() == 'true'
+            ))
+        return sorted(out, key=lambda x: x['date'])
 
-class State:
-    def __init__(s):
-        s.pl = defaultdict(list)
-        s.allow = defaultdict(lambda: [np.zeros(7), set()])
-        s.lg = [np.zeros(7), set()]
-        s.apos = defaultdict(lambda: [np.zeros(7), 0.0])
-        s.lpos = defaultdict(lambda: [np.zeros(7), 0.0])
+    R26, R27 = rows(p26, 26), rows(p27, 27)
+    def day(s): return dt.date.fromisoformat(s)
 
-    def add(s, r):
-        s.pl[r['id']].append(r)
-        a = s.allow[r['opp']]
-        a[0] += r['v']
-        a[1].add(r['gid'])
-        s.lg[0] += r['v']
-        s.lg[1].add((r['gid'], r['team']))
-        for d, k in ((s.apos, (r['opp'], r['pos'])), (s.lpos, r['pos'])):
-            d[k][0] += r['v']
-            d[k][1] += r['min']
+    def effects(R):
+        by = defaultdict(list)
+        for r in R: by[r['id']].append(r)
+        agg = defaultdict(lambda: [0, 0])
+        for L in by.values():
+            if len(L) < 20: continue
+            tot = sum(x['v'] for x in L); mins = sum(x['min'] for x in L); prev = None
+            for x in L:
+                exp = tot / mins * x['min']
+                keys = ['H' if x['home'] else 'A']
+                if prev and (day(x['date']) - day(prev)).days == 1: keys.append('B')
+                prev = x['date']
+                for k in keys:
+                    agg[k][0] = agg[k][0] + x['v']
+                    agg[k][1] = agg[k][1] + exp
+        return {k: np.clip(a / b, 0.9, 1.1) for k, (a, b) in agg.items()}
 
-    def oppf(s, opp, pos):
-        a, g = s.allow.get(opp, (None, set()))
-        n = len(g)
-        if not n or not s.lg[1]:
-            return np.ones(7)
-        lg = s.lg[0] / len(s.lg[1])
-        team = (a / n) / np.maximum(lg, 1e-9)
-        x, m = s.apos.get((opp, pos), (np.zeros(7), 0))
-        y, m2 = s.lpos[pos]
-        pf = (x / m) / np.maximum(y / m2, 1e-9) if m > 0 else np.ones(7)
-        f = 0.6 * team + 0.4 * pf
-        return np.clip(1 + (f - 1) * (n / (n + 12)) * 0.7, 0.85, 1.15)
+    EFF = effects(R26)
+    prior = {}
+    tmp = defaultdict(lambda: [0, 0, 0])
+    posr = defaultdict(lambda: [0, 0])
+    for r in R26:
+        t = tmp[r['id']]; t[0] = t[0] + r['v']; t[1] += r['min']; t[2] += 1
+        posr[r['pos']][0] = posr[r['pos']][0] + r['v']; posr[r['pos']][1] += r['min']
+    for i, (a, m, n) in tmp.items():
+        if m >= 200: prior[i] = a / m
+    POS = {k: a / m for k, (a, m) in posr.items()}
+    h2h = defaultdict(list)
+    for r in R26: h2h[(r['id'], r['opp'])].append(r)
 
-    def predict(s, pid, pos, opp, home, date, prev=None):
-        L = s.pl[pid]
-        if len(L) < 5:
-            return None
-        mins = [x['min'] for x in L]
-        em = 0.45 * np.mean(mins[-5:]) + 0.3 * np.mean(mins[-10:]) + 0.25 * np.mean(mins)
-        w = np.array([0.5 ** ((len(L) - 1 - i) / 12) for i in range(len(L))])
-        num = sum(wi * x['v'] for wi, x in zip(w, L))
-        den = float(sum(wi * x['min'] for wi, x in zip(w, L)))
-        base = prior.get(pid, POS[pos])
-        K = 250 if pid in prior else 120
-        rate = (num + base * K) / (den + K)
-        f = s.oppf(opp, pos) * EFF['H' if home else 'A']
-        b2b = (day(date) - day(prev or L[-1]['date'])).days == 1
-        if b2b:
-            f = f * EFF.get('B', 1)
-        H = h2h.get((pid, opp), []) + [x for x in L if x['opp'] == opp]
-        if H:
-            hv = sum(x['v'] for x in H)
-            hm = sum(x['min'] for x in H)
-            ratio = (hv / hm + 0.02) / (rate + 0.02)
-            n = len(H)
-            f = f * np.clip(1 + (ratio - 1) * (n / (n + 6)) * 0.15, 0.92, 1.08)
-        return em, em * rate * f, f
+    class State:
+        def __init__(s):
+            s.pl = defaultdict(list); s.allow = defaultdict(lambda: [np.zeros(7), set()])
+            s.lg = [np.zeros(7), set()]; s.apos = defaultdict(lambda: [np.zeros(7), 0.0]); s.lpos = defaultdict(lambda: [np.zeros(7), 0.0])
+        def add(s, r):
+            s.pl[r['id']].append(r)
+            a = s.allow[r['opp']]; a[0] += r['v']; a[1].add(r['gid'])
+            s.lg[0] += r['v']; s.lg[1].add((r['gid'], r['team']))
+            for d, k in ((s.apos, (r['opp'], r['pos'])), (s.lpos, r['pos'])):
+                d[k][0] += r['v']; d[k][1] += r['min']
+        def oppf(s, opp, pos):
+            a, g = s.allow.get(opp, (None, set()))
+            n = len(g)
+            if not n or not s.lg[1]: return np.ones(7)
+            lg = s.lg[0] / len(s.lg[1]); team = (a / n) / np.maximum(lg, 1e-9)
+            x, m = s.apos.get((opp, pos), (np.zeros(7), 0)); y, m2 = s.lpos[pos]
+            pf = (x / m) / np.maximum(y / m2, 1e-9) if m > 0 else np.ones(7)
+            f = 0.6 * team + 0.4 * pf
+            return np.clip(1 + (f - 1) * (n / (n + 12)) * 0.7, 0.85, 1.15)
+        def predict(s, pid, pos, opp, home, date, prev=None):
+            L = s.pl[pid]
+            if len(L) < 5: return None
+            mins = [x['min'] for x in L]
+            em = 0.45 * np.mean(mins[-5:]) + 0.3 * np.mean(mins[-10:]) + 0.25 * np.mean(mins)
+            w = np.array([0.5 ** ((len(L) - 1 - i) / 12) for i in range(len(L))])
+            num = sum(wi * x['v'] for wi, x in zip(w, L)); den = float(sum(wi * x['min'] for wi, x in zip(w, L)))
+            base = prior.get(pid, POS[pos]); K = 250 if pid in prior else 120
+            rate = (num + base * K) / (den + K)
+            f = s.oppf(opp, pos) * EFF['H' if home else 'A']
+            b2b = (day(date) - day(prev or L[-1]['date'])).days == 1
+            if b2b: f = f * EFF.get('B', 1)
+            H = h2h.get((pid, opp), []) + [x for x in L if x['opp'] == opp]
+            if H:
+                hv = sum(x['v'] for x in H); hm = sum(x['min'] for x in H)
+                ratio = (hv / hm + 0.02) / (rate + 0.02); n = len(H)
+                f = f * np.clip(1 + (ratio - 1) * (n / (n + 6)) * 0.15, 0.92, 1.08)
+            return em, em * rate * f, f
 
-S = State()
-bt = []
-PRED = {}
-XS = []
-TG = defaultdict(list)
+    S = State(); bt = []; PRED = {}; XS = []; TG = defaultdict(list)
+    def regulars(t):
+        last = TG[t][-10:]; ids = set().union(*last) if last else set(); out_ = {}
+        for i in ids:
+            L = S.pl[i]
+            if not L or L[-1]['team'] != t or sum(i in g for g in last) < 3: continue
+            m = float(np.mean([x['min'] for x in L[-10:]]))
+            if m >= 20: out_[i] = m
+        return out_
+    def xval(pid, missing):
+        h = [x.get('M', 0) for x in S.pl[pid][-10:]]
+        return (missing - float(np.mean(h))) / 100 if h else 0.0
 
-def regulars(t):
-    last = TG[t][-10:]
-    ids = set().union(*last) if last else set()
-    out_ = {}
-    for i in ids:
-        L = S.pl[i]
-        if not L or L[-1]['team'] != t or sum(i in g for g in last) < 3:
-            continue
-        m = float(np.mean([x['min'] for x in L[-10:]]))
-        if m >= 20:
-            out_[i] = m
-    return out_
-
-def xval(pid, missing):
-    h = [x.get('M', 0) for x in S.pl[pid][-10:]]
-    return (missing - float(np.mean(h))) / 100 if h else 0.0
-
-dates = sorted({r['date'] for r in R27})
-TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).date().isoformat()
-byd = defaultdict(list)
-for r in R27:
-    byd[r['date']].append(r)
-
-for d in dates:
-    played_ = defaultdict(set)
-    for r in byd[d]:
-        played_[r['team']].add(r['id'])
-    for t, ids in played_.items():
-        reg = regulars(t)
-        M_ = sum(m for i, m in reg.items() if i not in ids)
+    dates = sorted({r['date'] for r in R27})
+    TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).date().isoformat()
+    byd = defaultdict(list)
+    for r in R27: byd[r['date']].append(r)
+    for d in dates:
+        played_ = defaultdict(set)
+        for r in byd[d]: played_[r['team']].add(r['id'])
+        for t, ids in played_.items():
+            reg = regulars(t); M_ = sum(m for i, m in reg.items() if i not in ids)
+            for r in byd[d]:
+                if r['team'] == t: r['M'] = M_
         for r in byd[d]:
-            if r['team'] == t:
-                r['M'] = M_
-    for r in byd[d]:
-        o = S.predict(r['id'], r['pos'], r['opp'], r['home'], d)
-        if o:
-            PRED[(nm(r['name']), d)] = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'])
-        if o and o[0] >= 15 and r['min'] >= 1:
-            last = [x for x in S.pl[r['id']]]
-            bt.append((d, o[1], r['v'], last))
-            XS.append(xval(r['id'], r['M']))
-    for r in byd[d]:
-        S.add(r)
-    for t, ids in played_.items():
-        TG[t].append(ids)
+            o = S.predict(r['id'], r['pos'], r['opp'], r['home'], d)
+            if o: PRED[(nm(r['name']), d)] = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'])
+            if o and o[0] >= 15 and r['min'] >= 1:
+                last = [x for x in S.pl[r['id']]]
+                bt.append((d, o[1], r['v'], last)); XS.append(xval(r['id'], r['M']))
+        for r in byd[d]: S.add(r)
+        for t, ids in played_.items(): TG[t].append(ids)
 
-cut = dates[int(len(dates) * 0.6)]
-NK = len(KEYS)
-num_ = np.zeros(NK)
-den_ = np.zeros(NK)
-for b, x in zip(bt, XS):
-    if b[0] < cut:
-        num_ += x * b[1] * (b[2] - b[1])
-        den_ += (x * b[1]) ** 2
-BETA = np.clip(num_ / np.maximum(den_, 1e-9), -0.6, 0.6)
-BETA = BETA * np.array([1.0 if k == 'pts' else 0.0 for k in KEYS])
+    cut = dates[int(len(dates) * 0.6)]
+    NK = len(KEYS); num_ = np.zeros(NK); den_ = np.zeros(NK)
+    for b, x in zip(bt, XS):
+        if b[0] < cut: num_ += x * b[1] * (b[2] - b[1]); den_ += (x * b[1]) ** 2
+    BETA = np.clip(num_ / np.maximum(den_, 1e-9), -0.6, 0.6)
+    BETA = BETA * np.array([1.0 if k == 'pts' else 0.0 for k in KEYS])
+    def adj(mu, x): return mu * np.clip(1 + BETA * x, 0.8, 1.3)
+    def mae(rs): return [round(float(np.mean([abs(m[i] - y[i]) for m, y in rs])), 4) for i in (0, 1, 2)]
+    sel = [(b, x) for b, x in zip(bt, XS) if b[0] >= cut and x >= 0.2]
+    MATE = [len(sel), mae([(b[1], b[2]) for b, x in sel]), mae([(adj(b[1], x), b[2]) for b, x in sel])]
+    bt = [(b[0], adj(b[1], x), b[2], b[3]) for b, x in zip(bt, XS)]
+    PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4]) for k, v in PRED.items()}
 
-def adj(mu, x):
-    return mu * np.clip(1 + BETA * x, 0.8, 1.3)
+    def fit_k(mu, y):
+        ex = np.sum((y - mu) ** 2 - mu)
+        return float(np.sum(mu ** 2) / ex) if ex > 0 else 1000.0
+    def cdf(mu, k, n):
+        p = k / (k + mu); t = p ** k; s = t
+        for i in range(n):
+            t *= (i + k) / (i + 1) * (1 - p); s += t
+        return min(1.0, s)
 
-def mae(rs):
-    return [round(float(np.mean([abs(m[i] - y[i]) for m, y in rs])), 4) for i in (0, 1, 2)]
-
-sel = [(b, x) for b, x in zip(bt, XS) if b[0] >= cut and x >= 0.2]
-MATE = [len(sel), mae([(b[1], b[2]) for b, x in sel]), mae([(adj(b[1], x), b[2]) for b, x in sel])]
-bt = [(b[0], adj(b[1], x), b[2], b[3]) for b, x in zip(bt, XS)]
-PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4]) for k, v in PRED.items()}
-
-def fit_k(mu, y):
-    ex = np.sum((y - mu) ** 2 - mu)
-    return float(np.sum(mu ** 2) / ex) if ex > 0 else 1000.0
-
-def cdf(mu, k, n):
-    p = k / (k + mu)
-    t = p ** k
-    s = t
-    for i in range(n):
-        t *= (i + k) / (i + 1) * (1 - p)
-        s += t
-    return min(1.0, s)
-
-K = {}
-train = [b for b in bt if b[0] < cut]
-test = [b for b in bt if b[0] >= cut]
-for m, ix in MK.items():
-    K[m] = fit_k(np.array([b[1][ix].sum() for b in train]), np.array([b[2][ix].sum() for b in train]))
-
-obs = []
-model_only_preds = []
-for d, mu, y, _ in test:
+    K = {}; train = [b for b in bt if b[0] < cut]; test = [b for b in bt if b[0] >= cut]
     for m, ix in MK.items():
-        a = mu[ix].sum()
-        v = y[ix].sum()
-        for mult in (0.6, 0.8, 1.0, 1.2, 1.4):
-            line = math.floor(a * mult) + 0.5
-            po = 1 - cdf(a, K[m], int(line))
-            side = po >= 0.5
-            p_side = po if side else 1 - po
-            hit = int((v > line) == side)
-            obs.append((p_side, hit, m))
-            if mult == 1.0:
-                model_only_preds.append((p_side, hit))
+        K[m] = fit_k(np.array([b[1][ix].sum() for b in train]), np.array([b[2][ix].sum() for b in train]))
 
-o = pd.DataFrame(obs, columns=['p', 'hit', 'm'])
-o['bin'] = pd.cut(o.p, [0.5, 0.6, 0.7, 0.8, 0.9, 1.001], right=False)
-cal = o.groupby('bin', observed=True).agg(pred=('p', 'mean'), real=('hit', 'mean'), n=('hit', 'size'))
-CAL = [[round(float(a), 3), round(float(b), 3), int(c)] for a, b, c in cal.values]
+    obs = []; model_only_preds = []
+    for d, mu, y, _ in test:
+        for m, ix in MK.items():
+            a = mu[ix].sum(); v = y[ix].sum()
+            for mult in (0.6, 0.8, 1.0, 1.2, 1.4):
+                line = math.floor(a * mult) + 0.5
+                po = 1 - cdf(a, K[m], int(line)); side = po >= 0.5
+                p_side = po if side else 1 - po
+                hit = int((v > line) == side)
+                obs.append((p_side, hit, m))
+                if mult == 1.0: model_only_preds.append((p_side, hit))
 
-if model_only_preds:
-    mp = np.array([x[0] for x in model_only_preds])
-    mh = np.array([x[1] for x in model_only_preds])
-    eps = 1e-6
-    mp_c = np.clip(mp, eps, 1 - eps)
-    MODEL_ONLY = {
-        'n': int(len(mh)),
-        'winrate': round(float(mh.mean()), 3),
-        'brier': round(float(np.mean((mp - mh) ** 2)), 4),
-        'logloss': round(float(-np.mean(mh * np.log(mp_c) + (1 - mh) * np.log(1 - mp_c))), 4),
-    }
-else:
-    MODEL_ONLY = {'n': 0, 'winrate': None, 'brier': None, 'logloss': None}
+    o = pd.DataFrame(obs, columns=['p', 'hit', 'm'])
+    o['bin'] = pd.cut(o.p, [0.5, 0.6, 0.7, 0.8, 0.9, 1.001], right=False)
+    cal = o.groupby('bin', observed=True).agg(pred=('p', 'mean'), real=('hit', 'mean'), n=('hit', 'size'))
+    CAL = [[round(float(a), 3), round(float(b), 3), int(c)] for a, b, c in cal.values]
 
-# ---- upcoming
-TR = dt.timezone(dt.timedelta(hours=3))
-up = sch[
-    (sch.status_type_completed.astype(str).str.lower() != 'true')
-    & (sch.game_date >= TODAY)
-    & (sch.game_date <= str(day(TODAY) + dt.timedelta(9)))
-    & sch.home_abbreviation.isin(NBA)
-    & sch.away_abbreviation.isin(NBA)
-].sort_values('date')
-done = sch[(sch.status_type_completed.astype(str).str.lower() == 'true') & sch.season_type.isin([2, 3, 5]) & sch.home_abbreviation.isin(NBA)].sort_values('date')
-lastgids = defaultdict(list)
-for r in done.itertuples():
-    for t in (r.home_abbreviation, r.away_abbreviation):
-        lastgids[t].append(int(r.game_id))
-cur = {i: L[-1]['team'] for i, L in S.pl.items()}
-played = defaultdict(set)
-for r in R27:
-    played[r['id']].add(r['gid'])
-tdays = defaultdict(set)
-for r in sch.itertuples():
-    for t in (r.home_abbreviation, r.away_abbreviation):
-        tdays[t].add(str(r.game_date)[:10])
-
-games = []
-for g in up.itertuples():
-    when = dt.datetime.fromisoformat(g.date.replace('Z', '+00:00')).astimezone(TR)
-    gd = str(g.game_date)[:10]
-    h, a = g.home_abbreviation, g.away_abbreviation
-    pls = []
-    for i, t in cur.items():
-        if t not in (h, a):
-            continue
-        L = S.pl[i]
-        if len(L) < 5:
-            continue
-        y = str(day(gd) - dt.timedelta(1))
-        o_ = S.predict(i, L[-1]['pos'], a if t == h else h, t == h, gd, y if y in tdays[t] else '2000-01-01')
-        if not o_ or o_[0] < 14:
-            continue
-        miss = 0
-        for gid in reversed(lastgids[t]):
-            if gid in played[i]:
-                break
-            miss += 1
-        if miss >= 8:
-            continue
-        of = S.oppf(a if t == h else h, L[-1]['pos'])
-        pls.append([i, t, round(float(o_[0]), 1), [round(float(x), 3) for x in o_[1]], miss, [round(float(of[k]), 3) for k in (0, 1, 2, 3)]])
-    pls.sort(key=lambda x: -x[3][0])
-    games.append(dict(
-        id=int(g.game_id), day=when.strftime('%Y-%m-%d'), time=when.strftime('%H:%M'),
-        us=gd, h=h, a=a, pl=pls,
-        b2b=[int(str(day(gd) - dt.timedelta(1)) in tdays[t]) for t in (a, h)]
-    ))
-
-# ---- sportsbook lines + The Odds API fallback
-PM = {
-    'points': 'pts', 'rebounds': 'reb', 'assists': 'ast', '3-pointers': 'tpm',
-    'points,-rebounds,-&-assists': 'pra', 'points-&-rebounds': 'pr',
-    'points-&-assists': 'pa', 'rebounds-&-assists': 'ra'
-}
-pr = pd.read_csv(D + 'props.csv')
-ODDS_STATUS = 'snapshots'
-ODDS_WARNING = None
-
-def is_props_stale(df):
-    if df.empty or 'fetched_utc' not in df.columns:
-        return True
-    ts = pd.to_datetime(df['fetched_utc'], utc=True, errors='coerce').dropna()
-    if ts.empty:
-        return True
-    age_hours = (dt.datetime.now(dt.timezone.utc) - ts.max().to_pydatetime()).total_seconds() / 3600.0
-    return age_hours > 6.0
-
-if is_props_stale(pr):
-    api_key = os.environ.get('ODDS_API_KEY', '').strip()
-    if api_key:
-        try:
-            events_path = D + 'odds_events.json'
-            subprocess.run([
-                'curl', '-sSfL', '-m', '30',
-                f'https://api.the-odds-api.com/v4/sports/basketball_nba/events?apiKey={api_key}',
-                '-o', events_path
-            ], check=True)
-            ev_list = json.load(open(events_path))
-            fb_rows = []
-            now_utc_str = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-            now_et_str = dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).strftime('%Y-%m-%d %H:%M:%S')
-            mkt_map = {
-                'player_points': 'points',
-                'player_rebounds': 'rebounds',
-                'player_assists': 'assists',
-                'player_threes': '3-pointers',
-                'player_points_rebounds_assists': 'points,-rebounds,-&-assists',
-            }
-            for ev in ev_list[:6]:
-                eid = ev.get('id')
-                if not eid:
-                    continue
-                op_path = D + f'odds_{eid}.json'
-                rc = subprocess.run([
-                    'curl', '-sSfL', '-m', '30',
-                    f'https://api.the-odds-api.com/v4/sports/basketball_nba/events/{eid}/odds?apiKey={api_key}&regions=us&markets={",".join(mkt_map.keys())}&oddsFormat=american',
-                    '-o', op_path
-                ], capture_output=True).returncode
-                if rc != 0:
-                    continue
-                payload = json.load(open(op_path))
-                for bk in payload.get('bookmakers', []):
-                    bname = bk.get('title', 'OddsAPI')
-                    for mk in bk.get('markets', []):
-                        m_lbl = mkt_map.get(mk.get('key'))
-                        if not m_lbl:
-                            continue
-                        by_player = defaultdict(dict)
-                        for oc in mk.get('outcomes', []):
-                            pname = oc.get('description')
-                            side = oc.get('name')
-                            pt = oc.get('point')
-                            pr_odds = oc.get('price')
-                            if pname is not None and pt is not None and pr_odds is not None:
-                                by_player[(pname, pt)][side] = pr_odds
-                        for (pname, pt), sides in by_player.items():
-                            if 'Over' in sides and 'Under' in sides:
-                                fb_rows.append(dict(
-                                    state='Pregame', player=pname, market=m_lbl,
-                                    over_line=pt, under_line=pt,
-                                    over_odds=sides['Over'], under_odds=sides['Under'],
-                                    over_book=bname, under_book=bname,
-                                    fetched_utc=now_utc_str, fetched_et=now_et_str
-                                ))
-            if fb_rows:
-                pr = pd.DataFrame(fb_rows)
-                ODDS_STATUS = 'odds_api_fallback'
-                ODDS_WARNING = 'snapshots.csv güncel değil; The Odds API yedeği kullanıldı.'
-            else:
-                ODDS_STATUS = 'model_only'
-                ODDS_WARNING = 'Çizgiler güncel değil (The Odds API oyuncu prop döndürmedi).'
-        except Exception:
-            ODDS_STATUS = 'model_only'
-            ODDS_WARNING = 'Çizgiler güncel değil (The Odds API yedek isteği başarısız).'
+    if model_only_preds:
+        mp = np.array([x[0] for x in model_only_preds]); mh = np.array([x[1] for x in model_only_preds])
+        mp_c = np.clip(mp, 1e-6, 1 - 1e-6)
+        MODEL_ONLY = {
+            'n': int(len(mh)),
+            'winrate': round(float(mh.mean()), 3),
+            'brier': round(float(np.mean((mp - mh) ** 2)), 4),
+            'logloss': round(float(-np.mean(mh * np.log(mp_c) + (1 - mh) * np.log(1 - mp_c))), 4),
+        }
     else:
-        ODDS_STATUS = 'model_only'
-        ODDS_WARNING = 'Çizgiler güncel değil (ODDS_API_KEY tanımlı değil).'
+        MODEL_ONLY = {'n': 0, 'winrate': None, 'brier': None, 'logloss': None}
 
-def dec(a):
-    a = float(str(a).replace('+', '')) if str(a).lower() != 'even' else 100
-    return 1 + (a / 100 if a > 0 else 100 / -a)
+    TR = dt.timezone(dt.timedelta(hours=3))
+    up = sch[(sch.status_type_completed.astype(str).str.lower() != 'true') & (sch.game_date >= TODAY) & (sch.game_date <= str(day(TODAY) + dt.timedelta(9))) & sch.home_abbreviation.isin(NBA) & sch.away_abbreviation.isin(NBA)].sort_values('date')
+    done = sch[(sch.status_type_completed.astype(str).str.lower() == 'true') & sch.season_type.isin([2, 3, 5]) & sch.home_abbreviation.isin(NBA)].sort_values('date')
+    lastgids = defaultdict(list)
+    for r in done.itertuples():
+        for t in (r.home_abbreviation, r.away_abbreviation): lastgids[t].append(int(r.game_id))
+    cur = {i: L[-1]['team'] for i, L in S.pl.items()}
+    played = defaultdict(set)
+    for r in R27: played[r['id']].add(r['gid'])
+    tdays = defaultdict(set)
+    for r in sch.itertuples():
+        for t in (r.home_abbreviation, r.away_abbreviation): tdays[t].add(str(r.game_date)[:10])
 
-BT = {t: [0, 0, 0.0] for t in (0, 0.05, 0.10, 0.20)}
-LINES = defaultdict(dict)
-H = []
-W = 0.2
-ALT = [0.0, 0.0, 0]
-MBT = []
-mbt_from = None
+    games = []
+    for g in up.itertuples():
+        when = dt.datetime.fromisoformat(g.date.replace('Z', '+00:00')).astimezone(TR)
+        gd = str(g.game_date)[:10]; h, a = g.home_abbreviation, g.away_abbreviation
+        pls = []
+        for i, t in cur.items():
+            if t not in (h, a): continue
+            L = S.pl[i]
+            if len(L) < 5: continue
+            y = str(day(gd) - dt.timedelta(1))
+            o_ = S.predict(i, L[-1]['pos'], a if t == h else h, t == h, gd, y if y in tdays[t] else '2000-01-01')
+            if not o_ or o_[0] < 14: continue
+            miss = 0
+            for gid in reversed(lastgids[t]):
+                if gid in played[i]: break
+                miss += 1
+            if miss >= 8: continue
+            of = S.oppf(a if t == h else h, L[-1]['pos'])
+            pls.append([i, t, round(float(o_[0]), 1), [round(float(x), 3) for x in o_[1]], miss, [round(float(of[k]), 3) for k in (0, 1, 2, 3)]])
+        pls.sort(key=lambda x: -x[3][0])
+        games.append(dict(id=int(g.game_id), day=when.strftime('%Y-%m-%d'), time=when.strftime('%H:%M'), us=gd, h=h, a=a, pl=pls, b2b=[int(str(day(gd) - dt.timedelta(1)) in tdays[t]) for t in (a, h)]))
 
-if not pr.empty and {'state', 'over_line', 'under_line', 'over_odds', 'under_odds', 'fetched_utc', 'fetched_et', 'player', 'market'}.issubset(pr.columns):
-    pr = pr[pr.state == 'Pregame'].dropna(subset=['over_line', 'under_line', 'over_odds', 'under_odds']).sort_values('fetched_utc')
-    if not pr.empty:
-        pr['d'] = pr.fetched_et.astype(str).str[:10]
-        pr['k'] = pr.player.map(nm)
-        pr['m'] = pr.market.map(PM)
-        pr = pr.dropna(subset=['m']).drop_duplicates(['d', 'k', 'm'], keep='last')
-        mbt_from = pr.d.min() if not pr.empty else None
+    PM = {'points': 'pts', 'rebounds': 'reb', 'assists': 'ast', '3-pointers': 'tpm', 'points,-rebounds,-&-assists': 'pra', 'points-&-rebounds': 'pr', 'points-&-assists': 'pa', 'rebounds-&-assists': 'ra'}
+    pr = pd.read_csv(D + 'props.csv')
+    ODDS_STATUS = 'snapshots'; ODDS_WARNING = None
 
-        for r in pr.itertuples():
-            q = PRED.get((r.k, r.d))
-            if not q:
-                continue
-            mu, y, _, _ = q
-            ix = MK[r.m]
-            a_ = mu[ix].sum()
-            v_ = y[ix].sum()
-            cands = []
-            for side, line, od in (('o', r.over_line, r.over_odds), ('u', r.under_line, r.under_odds)):
-                p = 1 - cdf(a_, K[r.m], int(math.floor(line)))
-                if side == 'u':
-                    p = 1 - p if line % 1 else cdf(a_, K[r.m], int(line) - 1)
-                if v_ == line:
-                    continue
-                o_ = dec(od)
-                cands.append((p * o_ - 1, (v_ > line) == (side == 'o'), o_))
-            if not cands:
-                continue
-            ev, win, o_ = max(cands)
-            for t in BT:
-                if ev > t:
-                    BT[t][0] += 1
-                    BT[t][1] += int(win)
-                    BT[t][2] += (o_ - 1) if win else -1
-        MBT = [[t, n, round(w / n, 3), round(pl / n, 3)] for t, (n, w, pl) in BT.items() if n]
+    def is_props_stale(df):
+        if df.empty or 'fetched_utc' not in df.columns: return True
+        ts = pd.to_datetime(df['fetched_utc'], utc=True, errors='coerce').dropna()
+        if ts.empty: return True
+        return (dt.datetime.now(dt.timezone.utc) - ts.max().to_pydatetime()).total_seconds() / 3600.0 > 6.0
 
-        for r in pr[pr.d >= TODAY].itertuples():
-            LINES[(r.d, r.k)][r.m] = [
-                float(r.over_line), round(dec(r.over_odds), 2), r.over_book,
-                float(r.under_line), round(dec(r.under_odds), 2), r.under_book
-            ]
+    if is_props_stale(pr):
+        api_key = os.environ.get('ODDS_API_KEY', '').strip()
+        if api_key:
+            try:
+                events_path = D + 'odds_events.json'
+                subprocess.run(['curl', '-sSfL', '-m', '30', f'https://api.the-odds-api.com/v4/sports/basketball_nba/events?apiKey={api_key}', '-o', events_path], check=True)
+                ev_list = json.load(open(events_path))
+                fb_rows = []
+                now_utc_str = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                now_et_str = dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).strftime('%Y-%m-%d %H:%M:%S')
+                mkt_map = {'player_points': 'points', 'player_rebounds': 'rebounds', 'player_assists': 'assists', 'player_threes': '3-pointers', 'player_points_rebounds_assists': 'points,-rebounds,-&-assists'}
+                for ev in ev_list[:6]:
+                    eid = ev.get('id')
+                    if not eid: continue
+                    op_path = D + f'odds_{eid}.json'
+                    rc = subprocess.run(['curl', '-sSfL', '-m', '30', f'https://api.the-odds-api.com/v4/sports/basketball_nba/events/{eid}/odds?apiKey={api_key}&regions=us&markets={",".join(mkt_map.keys())}&oddsFormat=american', '-o', op_path], capture_output=True).returncode
+                    if rc != 0: continue
+                    payload = json.load(open(op_path))
+                    for bk in payload.get('bookmakers', []):
+                        bname = bk.get('title', 'OddsAPI')
+                        for mk in bk.get('markets', []):
+                            m_lbl = mkt_map.get(mk.get('key'))
+                            if not m_lbl: continue
+                            by_player = defaultdict(dict)
+                            for oc in mk.get('outcomes', []):
+                                pname, side, pt, pr_odds = oc.get('description'), oc.get('name'), oc.get('point'), oc.get('price')
+                                if pname is not None and pt is not None and pr_odds is not None:
+                                    by_player[(pname, pt)][side] = pr_odds
+                            for (pname, pt), sides in by_player.items():
+                                if 'Over' in sides and 'Under' in sides:
+                                    fb_rows.append(dict(state='Pregame', player=pname, market=m_lbl, over_line=pt, under_line=pt, over_odds=sides['Over'], under_odds=sides['Under'], over_book=bname, under_book=bname, fetched_utc=now_utc_str, fetched_et=now_et_str))
+                if fb_rows:
+                    pr = pd.DataFrame(fb_rows); ODDS_STATUS = 'odds_api_fallback'; ODDS_WARNING = 'snapshots.csv güncel değil; The Odds API yedeği kullanıldı.'
+                else:
+                    ODDS_STATUS = 'model_only'; ODDS_WARNING = 'Çizgiler güncel değil (The Odds API oyuncu prop döndürmedi).'
+            except Exception:
+                ODDS_STATUS = 'model_only'; ODDS_WARNING = 'Çizgiler güncel değil (The Odds API yedek isteği başarısız).'
+        else:
+            ODDS_STATUS = 'model_only'; ODDS_WARNING = 'Çizgiler güncel değil (ODDS_API_KEY tanımlı değil).'
 
-        def mkt_mu(mk, line, po):
-            lo, hi = 0.01, 90.0
+    def dec(a):
+        a = float(str(a).replace('+', '')) if str(a).lower() != 'even' else 100
+        return 1 + (a / 100 if a > 0 else 100 / -a)
+
+    BT = {t: [0, 0, 0.0] for t in (0, 0.05, 0.10, 0.20)}
+    LINES = defaultdict(dict); H = []; W = 0.2; ALT = [0.0, 0.0, 0]; MBT = []; mbt_from = None
+
+    if not pr.empty and {'state', 'over_line', 'under_line', 'over_odds', 'under_odds', 'fetched_utc', 'fetched_et', 'player', 'market'}.issubset(pr.columns):
+        pr = pr[pr.state == 'Pregame'].dropna(subset=['over_line', 'under_line', 'over_odds', 'under_odds']).sort_values('fetched_utc')
+        if not pr.empty:
+            pr['d'] = pr.fetched_et.astype(str).str[:10]; pr['k'] = pr.player.map(nm); pr['m'] = pr.market.map(PM)
+            pr = pr.dropna(subset=['m']).drop_duplicates(['d', 'k', 'm'], keep='last')
+            mbt_from = pr.d.min() if not pr.empty else None
+            for r in pr.itertuples():
+                q = PRED.get((r.k, r.d))
+                if not q: continue
+                mu, y, _, _ = q; ix = MK[r.m]; a_ = mu[ix].sum(); v_ = y[ix].sum(); cands = []
+                for side, line, od in (('o', r.over_line, r.over_odds), ('u', r.under_line, r.under_odds)):
+                    p = 1 - cdf(a_, K[r.m], int(math.floor(line)))
+                    if side == 'u': p = 1 - p if line % 1 else cdf(a_, K[r.m], int(line) - 1)
+                    if v_ == line: continue
+                    o_ = dec(od); cands.append((p * o_ - 1, (v_ > line) == (side == 'o'), o_))
+                if not cands: continue
+                ev, win, o_ = max(cands)
+                for t in BT:
+                    if ev > t: BT[t][0] += 1; BT[t][1] += int(win); BT[t][2] += (o_ - 1) if win else -1
+            MBT = [[t, n, round(w / n, 3), round(pl / n, 3)] for t, (n, w, pl) in BT.items() if n]
+            for r in pr[pr.d >= TODAY].itertuples():
+                LINES[(r.d, r.k)][r.m] = [float(r.over_line), round(dec(r.over_odds), 2), r.over_book, float(r.under_line), round(dec(r.under_odds), 2), r.under_book]
+            def mkt_mu(mk, line, po):
+                lo, hi = 0.01, 90.0
+                for _ in range(40):
+                    md = (lo + hi) / 2
+                    if 1 - cdf(md, K[mk], int(math.floor(line))) < po: lo = md
+                    else: hi = md
+                return md
+            def fair(o_, u_):
+                a_, b_ = 1 / o_, 1 / u_; return a_ / (a_ + b_)
+            for r in pr.itertuples():
+                q = PRED.get((r.k, r.d))
+                if not q or r.over_line != r.under_line or r.over_line % 1 == 0: continue
+                mu, y, _, _ = q; ix = MK[r.m]; po = fair(dec(r.over_odds), dec(r.under_odds))
+                H.append((r.d, r.m, float(r.over_line), po, mkt_mu(r.m, r.over_line, po), float(mu[ix].sum()), float(y[ix].sum())))
+            ds = sorted({h[0] for h in H})
+            if len(ds) >= 2:
+                split = ds[int(len(ds) * 0.6)]
+                def ll(w, rs):
+                    if not rs: return 999.0
+                    t = 0.0
+                    for d_, m, l, po, mm, mu, y in rs:
+                        p = 1 - cdf(w * mu + (1 - w) * mm, K[m], int(l)); p = min(0.999, max(0.001, p))
+                        t -= math.log(p if y > l else 1 - p)
+                    return t / len(rs)
+                tr = [h for h in H if h[0] < split]; te = [h for h in H if h[0] >= split]
+                if tr and te:
+                    W = min([i / 10 for i in range(11)], key=lambda w: ll(w, tr))
+                    tot = hitn = 0; sp = 0.0
+                    for d_, m, l, po, mm, mu, y in te:
+                        mean_ = W * mu + (1 - W) * mm; best_ = None
+                        for x in range(0, 80):
+                            ln = x + 0.5; p = 1 - cdf(mean_, K[m], x)
+                            if p > 0 and 0.93 / p >= 1.30: best_ = (ln, p); break
+                        if best_ and best_[1] >= 0.58:
+                            tot += 1; hitn += int(y > best_[0]); sp += best_[1]
+                    if tot: ALT = [round(sp / tot, 3), round(hitn / tot, 3), tot]
+            for (d_, k_), D_ in LINES.items():
+                for m, v in D_.items():
+                    po = fair(v[1], v[4]); v.append(round(mkt_mu(m, v[0], po), 3))
+
+    by_day_picks = defaultdict(list)
+    for (k_name, d_str), (mu, y, gid, team) in PRED.items():
+        if d_str < cut: continue
+        for m_key in ('pts', 'reb', 'ast', 'tpm'):
+            ix = MK[m_key]; a_ = float(mu[ix].sum()); v_ = float(y[ix].sum()); line = math.floor(a_) + 0.5
+            p_over = 1 - cdf(a_, K[m_key], int(line)); side_over = p_over >= 0.5
+            p_hit = p_over if side_over else (1 - p_over); est_odds = 0.93 / max(p_hit, 1e-6)
+            if 1.25 <= est_odds <= 1.75 and p_hit >= 0.56:
+                won = (v_ > line) if side_over else (v_ < line)
+                by_day_picks[d_str].append((gid, p_hit, round(est_odds, 2), int(won)))
+
+    coupons_n = coupons_won = 0; coupons_profit = 0.0
+    for d_str in sorted(by_day_picks):
+        picks = sorted(by_day_picks[d_str], key=lambda x: -x[1])
+        chosen = []; used_gids = set(); prod_odds = 1.0
+        for gid, p_hit, od, won in picks:
+            if gid in used_gids: continue
+            if prod_odds * od <= 2.65:
+                chosen.append((od, won)); used_gids.add(gid); prod_odds *= od
+            if len(chosen) == 3 and 2.00 <= prod_odds <= 2.50: break
+        if len(chosen) >= 2 and 2.00 <= prod_odds <= 2.50:
+            coupons_n += 1
+            if all(w == 1 for _, w in chosen):
+                coupons_won += 1; coupons_profit += (prod_odds - 1.0)
+            else:
+                coupons_profit -= 1.0
+
+    COUPON_BACKTEST = {
+        'coupons': coupons_n,
+        'winrate': round(coupons_won / coupons_n, 3) if coupons_n else None,
+        'roi': round(coupons_profit / coupons_n, 3) if coupons_n else None,
+        'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50',
+    }
+
+    from zoneinfo import ZoneInfo
+    def ensure_pypdf():
+        try: import pypdf
+        except ImportError: subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'pypdf'], check=True)
+    def pdf_words(path):
+        import pypdf
+        return ' '.join(pg.extract_text() or '' for pg in pypdf.PdfReader(path).pages).split()
+    def from_nba():
+        ensure_pypdf()
+        now = dt.datetime.now(ZoneInfo('America/New_York'))
+        t = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
+        for k in range(120):
+            x = t - dt.timedelta(minutes=15 * k)
+            u = f"https://ak-static.cms.nba.com/referee/injury/Injury-Report_{x:%Y-%m-%d}_{x:%I}_{x:%M}{x:%p}.pdf"
+            rc = subprocess.run(['curl', '-sSfL', '-m', '20', '-A', 'Mozilla/5.0', '-o', D + 'inj.pdf', u], capture_output=True).returncode
+            if rc == 0: return pdf_words(D + 'inj.pdf'), (x.date().isoformat(), x.hour, x.minute), 'NBA'
+            if rc not in (22,): break
+        return None
+    def from_feed():
+        a = pd.read_csv(D + 'attempts.csv'); a = a[(a.status == 200) & (a.saved == 'yes')]
+        if a.empty: return [], (TODAY, 0, 0), 'yok'
+        def rkey(u):
+            x = re.search(r'(\d{4}-\d\d-\d\d)_(\d\d)_(\d\d)([AP]M)', str(u))
+            if not x: return ('', 0, 0)
+            d_, h, m, ap = x.groups(); return (d_, int(h) % 12 + (12 if ap == 'PM' else 0), int(m))
+        u = max(a.url, key=rkey); fn = str(u).split('/')[-1][:-4]
+        try:
+            get(IF + f'text/{rkey(u)[0]}/{fn}.txt', 'inj.csv')
+            return pd.read_csv(D + 'inj.csv').text.astype(str).tolist(), rkey(u), 'arşiv'
+        except Exception:
+            return [], rkey(u), 'arşiv-yok'
+
+    words, ET, SRC = from_nba() or from_feed()
+    flat = re.sub(r'[^a-z,]', '', unicodedata.normalize('NFKD', ''.join(words)).encode('ascii', 'ignore').decode().lower())
+    def injury(name):
+        parts = name.split(' ')
+        first, last = norm(parts[0]), norm(''.join(parts[1:]))
+        x = re.search(re.escape(last) + ',' + re.escape(first) + r'(outfor|out|doubtful|questionable|probable|available)', flat)
+        return {'outfor': 'Out', 'out': 'Out', 'doubtful': 'Doubtful', 'questionable': 'Questionable', 'probable': 'Probable', 'available': 'Available'}[x.group(1)] if x else None
+
+    REPORT = f'{ET[0]} {ET[1]:02d}:{ET[2]:02d} ET ({SRC})'
+    for g in games:
+        for p in g['pl']:
+            nmx = S.pl[p[0]][-1]['name']
+            st = injury(nmx) if (g['us'] == ET[0] or day(g['us']) <= day(ET[0]) + dt.timedelta(1)) else None
+            L_ = LINES.get((g['us'], nm(nmx)), {})
+            p.extend([st, L_, []])
+        if day(g['us']) <= day(ET[0]) + dt.timedelta(1):
+            for t in (g['h'], g['a']):
+                reg = regulars(t)
+                outs = {i: m for i, m in reg.items() if injury(S.pl[i][-1]['name']) in ('Out', 'Doubtful')}
+                M_ = sum(outs.values())
+                for p in g['pl']:
+                    if p[1] != t or p[0] in outs: continue
+                    x = xval(p[0], M_)
+                    p[3] = [round(float(v), 3) for v in adj(np.array(p[3]), x)]
+                    p[8] = [S.pl[i][-1]['name'] for i in outs]
+
+    teams = {}
+    tb = pd.read_csv(D + 'team_box_2027.csv', low_memory=False)
+    tb = tb[tb.season_type.isin([2, 3, 5]) & tb.team_abbreviation.isin(NBA)].sort_values('game_date_time')
+    for t, x in tb.groupby('team_abbreviation'):
+        poss = x.field_goals_attempted - x.offensive_rebounds + x.total_turnovers + 0.44 * x.free_throws_attempted
+        def av(z):
+            return dict(pf=round(z.team_score.mean(), 1), pa=round(z.opponent_team_score.mean(), 1), w=int((z.team_score > z.opponent_team_score).sum()), l=int((z.team_score < z.opponent_team_score).sum()))
+        opp = tb[tb.opponent_team_abbreviation == t]
+        teams[t] = dict(name=x.team_display_name.iloc[-1], all=av(x), l5=av(x.tail(5)), home=av(x[x.team_home_away == 'home']), away=av(x[x.team_home_away == 'away']), pace=round(float(poss.mean()), 1), reb=round(x.total_rebounds.mean(), 1), ast=round(x.assists.mean(), 1), tpm=round(x.three_point_field_goals_made.mean(), 1), orb=round(opp.total_rebounds.mean(), 1), oast=round(opp.assists.mean(), 1), otpm=round(opp.three_point_field_goals_made.mean(), 1), last=str(x.game_date.iloc[-1])[:10], form=''.join('G' if r.team_score > r.opponent_team_score else 'M' for r in x.tail(5).itertuples()))
+
+    meet = []
+    for d_ in (p26, p27):
+        for r in d_[['game_id', 'game_date', 'team_abbreviation', 'opponent_team_abbreviation', 'team_score', 'opponent_team_score', 'home_away']].drop_duplicates(['game_id', 'team_abbreviation']).itertuples():
+            if r.home_away == 'home' and r.team_score == r.team_score:
+                meet.append([str(r.game_date)[:10], r.team_abbreviation, r.opponent_team_abbreviation, int(r.team_score), int(r.opponent_team_score)])
+    meet.sort()
+
+    ids = {p[0] for g in games for p in g['pl']}
+    players = {}; allrows = defaultdict(list)
+    for r in R26 + R27:
+        if r['id'] in ids: allrows[r['id']].append(r)
+    for i, L in allrows.items():
+        players[i] = dict(n=L[-1]['name'], pos=L[-1]['pos'], log=[[x['date'], x['opp'], x['home'], int(round(x['min']))] + [int(v) for v in x['v']] + [x['season'], int(x['start'])] for x in L])
+
+    data = dict(
+        asof=max(dates), games=games, teams=teams, players=players, meet=meet,
+        K={k: round(v, 2) for k, v in K.items()}, cal=CAL, ntest=len(o), testfrom=cut,
+        mbt=MBT, mate=MATE, W=W, alt=ALT, mbt_from=mbt_from,
+        odds_status=ODDS_STATUS, odds_warning=ODDS_WARNING,
+        model_only_stats=MODEL_ONLY, coupon_backtest=COUPON_BACKTEST,
+        report=REPORT, built=dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M')
+    )
+    with open(OUT_JSON, 'w', encoding='utf-8') as f:
+        json.dump(data, f, separators=(',', ':'), ensure_ascii=False)
+    print(len(games), 'games', len(players), 'players', 'odds:', ODDS_STATUS, 'coupons:', COUPON_BACKTEST)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as e:
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr)
+        write_fallback_json('error', 'build.py hata verdi; yedek/önceki veri korundu.', str(e))
