@@ -251,6 +251,7 @@ def main():
             o = S.predict(r['id'], r['pos'], r['opp'], r['home'], d)
             if o:
                 key = (nm(r['name']), d)
+                # Tuple layout: (mu, y, x_val, gid, team, diff_est, pid)
                 entry = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'], r['diff_est'], r['id'])
                 PRED[key] = entry
                 PRED_BY_DATE[nm(r['name'])].append((d, entry))
@@ -308,11 +309,20 @@ def main():
                 for d_, mu, y_, l_, diff_e in bt
             ]
             PRED = {
-                k: ((v[0] * best_factor if v[5] >= 7.0 else v[0]), v[1], v[2], v[3], v[4], v[5], v[6])
+                k: ((v[0] * best_factor if v[5] >= 7.0 else v[0]), v[1], v[3], v[4], v[5], v[6])
                 for k, v in PRED.items()
             }
         else:
             best_factor = 1.0
+            PRED = {
+                k: (v[0], v[1], v[3], v[4], v[5], v[6])
+                for k, v in PRED.items()
+            }
+    else:
+        PRED = {
+            k: (v[0], v[1], v[3], v[4], v[5], v[6])
+            for k, v in PRED.items()
+        }
 
     def fit_k(mu, y):
         ex = np.sum((y - mu) ** 2 - mu)
