@@ -213,7 +213,7 @@ def main():
                 f = f * np.clip(1 + (ratio - 1) * (n / (n + 6)) * 0.15, 0.92, 1.08)
             return em, em * rate * f, f
 
-    S = State(); bt = []; PRED = {}; PRED_BY_DATE = defaultdict(list); XS = []; TG = defaultdict(list)
+    S = State(); bt = []; RAW_PRED = {}; XS = []; TG = defaultdict(list)
     team_score_hist = defaultdict(list)
     def regulars(t):
         last = TG[t][-10:]; ids = set().union(*last) if last else set(); out_ = {}
@@ -251,10 +251,8 @@ def main():
             o = S.predict(r['id'], r['pos'], r['opp'], r['home'], d)
             if o:
                 key = (nm(r['name']), d)
-                # Tuple layout: (mu, y, x_val, gid, team, diff_est, pid)
-                entry = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'], r['diff_est'], r['id'])
-                PRED[key] = entry
-                PRED_BY_DATE[nm(r['name'])].append((d, entry))
+                # (mu, y, x_val, gid, team, diff_est, pid)
+                RAW_PRED[key] = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'], r['diff_est'], r['id'])
             if o and o[0] >= 15 and r['min'] >= 1:
                 last = [x for x in S.pl[r['id']]]
                 bt.append((d, o[1], r['v'], last, r['diff_est'])); XS.append(xval(r['id'], r['M']))
@@ -276,7 +274,9 @@ def main():
     sel = [(b, x) for b, x in zip(bt, XS) if b[0] >= cut and x >= 0.2]
     MATE = [len(sel), mae([(b[1], b[2]) for b, x in sel]), mae([(adj(b[1], x), b[2]) for b, x in sel])]
     bt = [(b[0], adj(b[1], x), b[2], b[3], b[4]) for b, x in zip(bt, XS)]
-    PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4], v[5], v[6]) for k, v in PRED.items()}
+
+    # Canonical 6-tuple layout: (mu, y, gid, team, diff_est, pid)
+    PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4], v[5], v[6]) for k, v in RAW_PRED.items()}
 
     # Train blowout factor on d < cut only, apply on d >= cut only if MAE improves
     train_high = [(b[1], b[2]) for b in bt if b[0] < cut and b[4] >= 7.0]
@@ -309,20 +309,15 @@ def main():
                 for d_, mu, y_, l_, diff_e in bt
             ]
             PRED = {
-                k: ((v[0] * best_factor if v[5] >= 7.0 else v[0]), v[1], v[3], v[4], v[5], v[6])
+                k: ((v[0] * best_factor if v[4] >= 7.0 else v[0]), v[1], v[2], v[3], v[4], v[5])
                 for k, v in PRED.items()
             }
         else:
             best_factor = 1.0
-            PRED = {
-                k: (v[0], v[1], v[3], v[4], v[5], v[6])
-                for k, v in PRED.items()
-            }
-    else:
-        PRED = {
-            k: (v[0], v[1], v[3], v[4], v[5], v[6])
-            for k, v in PRED.items()
-        }
+
+    PRED_BY_DATE = defaultdict(list)
+    for (k_name, d_str), entry in PRED.items():
+        PRED_BY_DATE[k_name].append((d_str, entry))
 
     def fit_k(mu, y):
         ex = np.sum((y - mu) ** 2 - mu)
