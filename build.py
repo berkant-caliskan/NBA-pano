@@ -29,8 +29,13 @@ def write_fallback_json(status, warning, err_msg=None):
     existing.setdefault('W', 0.2)
     existing.setdefault('alt', [0.0, 0.0, 0])
     existing.setdefault('mbt_from', None)
-    existing.setdefault('model_only_stats', {'n': 0, 'winrate': None, 'brier': None, 'logloss': None})
-    existing.setdefault('coupon_backtest', {'coupons': 0, 'winrate': None, 'roi': None, 'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50'})
+    existing.setdefault('model_only_stats', {'n': 0, 'winrate': None, 'brier': None, 'logloss': None, 'by_market': {}})
+    existing.setdefault('coupon_backtest', {
+        'coupons': 0, 'winrate': None, 'roi': None, 'avg_odds': None,
+        'sample_size_warning': True,
+        'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50'
+    })
+    existing.setdefault('odds_remaining', None)
     existing.setdefault('report', 'Yedek mod')
     existing['odds_status'] = status
     existing['odds_warning'] = warning
@@ -42,6 +47,24 @@ def write_fallback_json(status, warning, err_msg=None):
 
 def get(url, name):
     subprocess.run(['curl', '-sSfL', '-m', '200', '-o', D + name, url], check=True)
+
+def curl_with_headers(url, out_path, hdr_path):
+    rc = subprocess.run(
+        ['curl', '-sSfL', '-m', '30', '-D', hdr_path, '-o', out_path, url],
+        capture_output=True
+    ).returncode
+    remaining = None
+    if os.path.exists(hdr_path):
+        try:
+            with open(hdr_path, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    if line.lower().startswith('x-requests-remaining:'):
+                        val = line.split(':', 1)[1].strip()
+                        if val.isdigit():
+                            remaining = int(val)
+        except Exception:
+            pass
+    return rc, remaining
 
 def norm(x):
     return re.sub(r'[^a-z]', '', unicodedata.normalize('NFKD', str(x)).encode('ascii', 'ignore').decode().lower())
@@ -237,7 +260,7 @@ def main():
     for m, ix in MK.items():
         K[m] = fit_k(np.array([b[1][ix].sum() for b in train]), np.array([b[2][ix].sum() for b in train]))
 
-    obs = []; model_only_preds = []
+    obs = []; model_only_preds = []; by_market_raw = defaultdict(list)
     for d, mu, y, _ in test:
         for m, ix in MK.items():
             a = mu[ix].sum(); v = y[ix].sum()
@@ -247,24 +270,37 @@ def main():
                 p_side = po if side else 1 - po
                 hit = int((v > line) == side)
                 obs.append((p_side, hit, m))
-                if mult == 1.0: model_only_preds.append((p_side, hit))
+                if mult == 1.0:
+                    model_only_preds.append((p_side, hit))
+                    if m in ('pts', 'reb', 'ast', 'tpm'):
+                        by_market_raw[m].append((p_side, hit, abs(a - v)))
 
     o = pd.DataFrame(obs, columns=['p', 'hit', 'm'])
     o['bin'] = pd.cut(o.p, [0.5, 0.6, 0.7, 0.8, 0.9, 1.001], right=False)
     cal = o.groupby('bin', observed=True).agg(pred=('p', 'mean'), real=('hit', 'mean'), n=('hit', 'size'))
     CAL = [[round(float(a), 3), round(float(b), 3), int(c)] for a, b, c in cal.values]
 
-    if model_only_preds:
-        mp = np.array([x[0] for x in model_only_preds]); mh = np.array([x[1] for x in model_only_preds])
+    def calc_metrics(pairs):
+        if not pairs:
+            return {'n': 0, 'winrate': None, 'brier': None, 'logloss': None}
+        mp = np.array([x[0] for x in pairs]); mh = np.array([x[1] for x in pairs])
         mp_c = np.clip(mp, 1e-6, 1 - 1e-6)
-        MODEL_ONLY = {
+        return {
             'n': int(len(mh)),
             'winrate': round(float(mh.mean()), 3),
             'brier': round(float(np.mean((mp - mh) ** 2)), 4),
             'logloss': round(float(-np.mean(mh * np.log(mp_c) + (1 - mh) * np.log(1 - mp_c))), 4),
         }
-    else:
-        MODEL_ONLY = {'n': 0, 'winrate': None, 'brier': None, 'logloss': None}
+
+    by_market = {}
+    for m_key in ('pts', 'reb', 'ast', 'tpm'):
+        rows_m = by_market_raw.get(m_key, [])
+        base_m = calc_metrics([(p, h) for p, h, _ in rows_m])
+        base_m['mae'] = round(float(np.mean([e for _, _, e in rows_m])), 4) if rows_m else None
+        by_market[m_key] = base_m
+
+    MODEL_ONLY = calc_metrics(model_only_preds)
+    MODEL_ONLY['by_market'] = by_market
 
     TR = dt.timezone(dt.timedelta(hours=3))
     up = sch[(sch.status_type_completed.astype(str).str.lower() != 'true') & (sch.game_date >= TODAY) & (sch.game_date <= str(day(TODAY) + dt.timedelta(9))) & sch.home_abbreviation.isin(NBA) & sch.away_abbreviation.isin(NBA)].sort_values('date')
@@ -303,7 +339,7 @@ def main():
 
     PM = {'points': 'pts', 'rebounds': 'reb', 'assists': 'ast', '3-pointers': 'tpm', 'points,-rebounds,-&-assists': 'pra', 'points-&-rebounds': 'pr', 'points-&-assists': 'pa', 'rebounds-&-assists': 'ra'}
     pr = pd.read_csv(D + 'props.csv')
-    ODDS_STATUS = 'snapshots'; ODDS_WARNING = None
+    ODDS_STATUS = 'snapshots'; ODDS_WARNING = None; ODDS_REMAINING = None
 
     def is_props_stale(df):
         if df.empty or 'fetched_utc' not in df.columns: return True
@@ -316,7 +352,15 @@ def main():
         if api_key:
             try:
                 events_path = D + 'odds_events.json'
-                subprocess.run(['curl', '-sSfL', '-m', '30', f'https://api.the-odds-api.com/v4/sports/basketball_nba/events?apiKey={api_key}', '-o', events_path], check=True)
+                ev_hdr = D + 'odds_events.hdr'
+                rc_ev, rem_ev = curl_with_headers(
+                    f'https://api.the-odds-api.com/v4/sports/basketball_nba/events?apiKey={api_key}',
+                    events_path, ev_hdr
+                )
+                if rem_ev is not None:
+                    ODDS_REMAINING = rem_ev
+                if rc_ev != 0:
+                    raise RuntimeError('events request failed')
                 ev_list = json.load(open(events_path))
                 fb_rows = []
                 now_utc_str = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -326,7 +370,13 @@ def main():
                     eid = ev.get('id')
                     if not eid: continue
                     op_path = D + f'odds_{eid}.json'
-                    rc = subprocess.run(['curl', '-sSfL', '-m', '30', f'https://api.the-odds-api.com/v4/sports/basketball_nba/events/{eid}/odds?apiKey={api_key}&regions=us&markets={",".join(mkt_map.keys())}&oddsFormat=american', '-o', op_path], capture_output=True).returncode
+                    op_hdr = D + f'odds_{eid}.hdr'
+                    rc, rem_op = curl_with_headers(
+                        f'https://api.the-odds-api.com/v4/sports/basketball_nba/events/{eid}/odds?apiKey={api_key}&regions=us&markets={",".join(mkt_map.keys())}&oddsFormat=american',
+                        op_path, op_hdr
+                    )
+                    if rem_op is not None:
+                        ODDS_REMAINING = rem_op
                     if rc != 0: continue
                     payload = json.load(open(op_path))
                     for bk in payload.get('bookmakers', []):
@@ -431,7 +481,7 @@ def main():
                 won = (v_ > line) if side_over else (v_ < line)
                 by_day_picks[d_str].append((gid, p_hit, round(est_odds, 2), int(won)))
 
-    coupons_n = coupons_won = 0; coupons_profit = 0.0
+    coupons_n = coupons_won = 0; coupons_profit = 0.0; coupons_odds_sum = 0.0
     for d_str in sorted(by_day_picks):
         picks = sorted(by_day_picks[d_str], key=lambda x: -x[1])
         chosen = []; used_gids = set(); prod_odds = 1.0
@@ -442,6 +492,7 @@ def main():
             if len(chosen) == 3 and 2.00 <= prod_odds <= 2.50: break
         if len(chosen) >= 2 and 2.00 <= prod_odds <= 2.50:
             coupons_n += 1
+            coupons_odds_sum += prod_odds
             if all(w == 1 for _, w in chosen):
                 coupons_won += 1; coupons_profit += (prod_odds - 1.0)
             else:
@@ -451,6 +502,8 @@ def main():
         'coupons': coupons_n,
         'winrate': round(coupons_won / coupons_n, 3) if coupons_n else None,
         'roi': round(coupons_profit / coupons_n, 3) if coupons_n else None,
+        'avg_odds': round(coupons_odds_sum / coupons_n, 2) if coupons_n else None,
+        'sample_size_warning': coupons_n < 50,
         'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50',
     }
 
@@ -540,13 +593,13 @@ def main():
         asof=max(dates), games=games, teams=teams, players=players, meet=meet,
         K={k: round(v, 2) for k, v in K.items()}, cal=CAL, ntest=len(o), testfrom=cut,
         mbt=MBT, mate=MATE, W=W, alt=ALT, mbt_from=mbt_from,
-        odds_status=ODDS_STATUS, odds_warning=ODDS_WARNING,
+        odds_status=ODDS_STATUS, odds_warning=ODDS_WARNING, odds_remaining=ODDS_REMAINING,
         model_only_stats=MODEL_ONLY, coupon_backtest=COUPON_BACKTEST,
         report=REPORT, built=dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M')
     )
     with open(OUT_JSON, 'w', encoding='utf-8') as f:
         json.dump(data, f, separators=(',', ':'), ensure_ascii=False)
-    print(len(games), 'games', len(players), 'players', 'odds:', ODDS_STATUS, 'coupons:', COUPON_BACKTEST)
+    print(len(games), 'games', len(players), 'players', 'odds:', ODDS_STATUS, 'remaining:', ODDS_REMAINING, 'coupons:', COUPON_BACKTEST)
 
 if __name__ == '__main__':
     try:
