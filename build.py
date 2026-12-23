@@ -102,20 +102,51 @@ class State:
             f=f*np.clip(1+(ratio-1)*(n/(n+6))*0.15,0.92,1.08)
         return em, em*rate*f, f
 # walk-forward backtest
-S=State(); bt=[];PRED={}
+S=State(); bt=[];PRED={};XS=[]
+TG=defaultdict(list)  # team -> [set of player ids] per game
+def regulars(t):
+    last=TG[t][-10:]; ids=set().union(*last) if last else set(); out_={}
+    for i in ids:
+        L=S.pl[i]
+        if not L or L[-1]['team']!=t or sum(i in g for g in last)<3: continue
+        m=float(np.mean([x['min'] for x in L[-10:]]))
+        if m>=20: out_[i]=m
+    return out_
+def xval(pid,missing):
+    h=[x.get('M',0) for x in S.pl[pid][-10:]]
+    return (missing-float(np.mean(h)))/100 if h else 0.0
 dates=sorted({r['date'] for r in R27})
 TODAY=dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).date().isoformat()
 byd=defaultdict(list)
 for r in R27: byd[r['date']].append(r)
 for d in dates:
+    played_=defaultdict(set)
+    for r in byd[d]: played_[r['team']].add(r['id'])
+    for t,ids in played_.items():
+        reg=regulars(t); M_=sum(m for i,m in reg.items() if i not in ids)
+        for r in byd[d]:
+            if r['team']==t: r['M']=M_
     for r in byd[d]:
         o=S.predict(r['id'],r['pos'],r['opp'],r['home'],d)
-        if o: PRED[(nm(r['name']),d)]=(o[1],r['v'])
+        if o: PRED[(nm(r['name']),d)]=(o[1],r['v'],xval(r['id'],r['M']))
         if o and o[0]>=15 and r['min']>=1:
             last=[x for x in S.pl[r['id']]]
-            bt.append((d,o[1],r['v'],last))
+            bt.append((d,o[1],r['v'],last)); XS.append(xval(r['id'],r['M']))
     for r in byd[d]: S.add(r)
+    for t,ids in played_.items(): TG[t].append(ids)
 cut=dates[int(len(dates)*0.6)]
+NK=len(KEYS); num_=np.zeros(NK); den_=np.zeros(NK)
+for b,x in zip(bt,XS):
+    if b[0]<cut: num_+=x*b[1]*(b[2]-b[1]); den_+=(x*b[1])**2
+BETA=np.clip(num_/np.maximum(den_,1e-9),-0.6,0.6)
+BETA=BETA*np.array([1.0 if k=='pts' else 0.0 for k in KEYS])   # only points improved out of sample
+def adj(mu,x): return mu*np.clip(1+BETA*x,0.8,1.3)
+def mae(rs): return [round(float(np.mean([abs(m[i]-y[i]) for m,y in rs])),4) for i in (0,1,2)]
+sel=[(b,x) for b,x in zip(bt,XS) if b[0]>=cut and x>=0.2]
+MATE=[len(sel),mae([(b[1],b[2]) for b,x in sel]),mae([(adj(b[1],x),b[2]) for b,x in sel])]
+print('beta',dict(zip(KEYS,np.round(BETA,3))),'teammate test n/before/after (pts,reb,ast)',MATE)
+bt=[(b[0],adj(b[1],x),b[2],b[3]) for b,x in zip(bt,XS)]
+PRED={k:(adj(v[0],v[2]),v[1]) for k,v in PRED.items()}
 def fit_k(mu,y):
     ex=np.sum((y-mu)**2-mu); 
     return float(np.sum(mu**2)/ex) if ex>0 else 1000.0
@@ -250,14 +281,34 @@ for (d_,k_),D_ in LINES.items():
         po=fair(v[1],v[4]) if v[0]==v[3] else None
         v.append(round(mkt_mu(m,v[0],po if po else (fair(v[1],v[4]))),3) if True else None)
 # ---- official injury report
-a=pd.read_csv(D+'attempts.csv'); a=a[(a.status==200)&(a.saved=='yes')]
-def rkey(u):
-    x=re.search(r'(\d{4}-\d\d-\d\d)_(\d\d)_(\d\d)([AP]M)',u)
-    if not x: return ('',0,0)
-    d_,h,m,ap=x.groups(); return (d_,int(h)%12+(12 if ap=='PM' else 0),int(m))
-u=max(a.url,key=rkey); fn=u.split('/')[-1][:-4]
-get(IF+f'text/{rkey(u)[0]}/{fn}.txt','inj.csv')
-words=pd.read_csv(D+'inj.csv').text.astype(str).tolist()
+from zoneinfo import ZoneInfo
+def ensure_pypdf():
+    try: import pypdf
+    except ImportError: subprocess.run([sys.executable,'-m','pip','install','-q','pypdf'],check=True)
+def pdf_words(path):
+    import pypdf
+    return ' '.join(pg.extract_text() or '' for pg in pypdf.PdfReader(path).pages).split()
+def from_nba():
+    ensure_pypdf()
+    now=dt.datetime.now(ZoneInfo('America/New_York'))
+    t=now.replace(minute=now.minute//15*15,second=0,microsecond=0)
+    for k in range(120):
+        x=t-dt.timedelta(minutes=15*k)
+        u=f"https://ak-static.cms.nba.com/referee/injury/Injury-Report_{x:%Y-%m-%d}_{x:%I}_{x:%M}{x:%p}.pdf"
+        rc=subprocess.run(['curl','-sSfL','-m','20','-A','Mozilla/5.0','-o',D+'inj.pdf',u],capture_output=True).returncode
+        if rc==0: return pdf_words(D+'inj.pdf'),(x.date().isoformat(),x.hour,x.minute),'NBA'
+        if rc not in (22,): break   # network blocked or down: stop trying
+    return None
+def from_feed():
+    a=pd.read_csv(D+'attempts.csv'); a=a[(a.status==200)&(a.saved=='yes')]
+    def rkey(u):
+        x=re.search(r'(\d{4}-\d\d-\d\d)_(\d\d)_(\d\d)([AP]M)',u)
+        if not x: return ('',0,0)
+        d_,h,m,ap=x.groups(); return (d_,int(h)%12+(12 if ap=='PM' else 0),int(m))
+    u=max(a.url,key=rkey); fn=u.split('/')[-1][:-4]
+    get(IF+f'text/{rkey(u)[0]}/{fn}.txt','inj.csv')
+    return pd.read_csv(D+'inj.csv').text.astype(str).tolist(),rkey(u),'arşiv'
+words,ET,SRC=from_nba() or from_feed()
 flat=unicodedata.normalize('NFKD',''.join(words)).encode('ascii','ignore').decode().lower()
 flat=re.sub(r'[^a-z,]','',flat)
 def injury(name):
@@ -265,7 +316,7 @@ def injury(name):
     first,last=norm(parts[0]),norm(''.join(parts[1:]))
     x=re.search(re.escape(last)+','+re.escape(first)+r'(outfor|out|doubtful|questionable|probable|available)',flat)
     return {'outfor':'Out','out':'Out','doubtful':'Doubtful','questionable':'Questionable','probable':'Probable','available':'Available'}[x.group(1)] if x else None
-ET=rkey(u); REPORT=f'{ET[0]} {ET[1]:02d}:{ET[2]:02d} ET'
+REPORT=f'{ET[0]} {ET[1]:02d}:{ET[2]:02d} ET ({SRC})'
 INJ={}
 for g in games:
     for p in g['pl']:
@@ -274,7 +325,17 @@ for g in games:
             st=injury(nmx)
         else: st=None
         L_=LINES.get((g['us'],nm(nmx)),{})
-        p.extend([st,L_])
+        p.extend([st,L_,[]])
+    if day(g['us'])<=day(ET[0])+dt.timedelta(1):
+        for t in (g['h'],g['a']):
+            reg=regulars(t)
+            outs={i:m for i,m in reg.items() if injury(S.pl[i][-1]['name']) in ('Out','Doubtful')}
+            M_=sum(outs.values())
+            for p in g['pl']:
+                if p[1]!=t or p[0] in outs: continue
+                x=xval(p[0],M_)
+                p[3]=[round(float(v),3) for v in adj(np.array(p[3]),x)]
+                p[8]=[S.pl[i][-1]['name'] for i in outs]
 print('report',REPORT,'listed',sum(1 for g in games for p in g['pl'] if p[6]),'with lines',sum(1 for g in games for p in g['pl'] if p[7]))
 # team stats
 teams={}
@@ -304,7 +365,7 @@ for r in R26+R27:
     if r['id'] in ids: allrows[r['id']].append(r)
 for i,L in allrows.items():
     players[i]=dict(n=L[-1]['name'],pos=L[-1]['pos'],log=[[x['date'],x['opp'],x['home'],int(round(x['min']))]+[int(v) for v in x['v']]+[x['season'],int(x['start'])] for x in L])
-data=dict(asof=max(dates),games=games,teams=teams,players=players,meet=meet,K={k:round(v,2) for k,v in K.items()},cal=CAL,ntest=len(o),testfrom=cut,mbt=MBT,W=W,alt=ALT,mbt_from=pr.d.min(),report=REPORT,built=dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M'))
+data=dict(asof=max(dates),games=games,teams=teams,players=players,meet=meet,K={k:round(v,2) for k,v in K.items()},cal=CAL,ntest=len(o),testfrom=cut,mbt=MBT,mate=MATE,W=W,alt=ALT,mbt_from=pr.d.min(),report=REPORT,built=dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M'))
 json.dump(data,open(os.path.dirname(os.path.abspath(__file__))+'/data.json','w'),separators=(',',':'),ensure_ascii=False)
 print(len(games),'games',len(players),'players')
 for g in games[:3]:
