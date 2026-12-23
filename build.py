@@ -39,7 +39,10 @@ def write_fallback_json(status, warning, err_msg=None):
         'lined_count': 0, 'model_only_count': 0,
         'rule': 'distinct_games_2_to_3_legs_odds_2.00_2.50'
     })
-    existing.setdefault('blowout_stats', {'n_high': 0, 'n_normal': 0, 'pts_mae_high': None, 'pts_mae_normal': None, 'pra_mae_high': None, 'pra_mae_normal': None})
+    existing.setdefault('blowout_stats', {
+        'n_high': 0, 'n_normal': 0, 'pts_mae_high': None, 'pts_mae_normal': None,
+        'pra_mae_high': None, 'pra_mae_normal': None, 'blowout_factor': 1.0, 'blowout_adj_applied': False
+    })
     existing.setdefault('clv_summary', {'n': 0, 'avg_edge': None})
     existing.setdefault('odds_remaining', None)
     existing.setdefault('report', 'Yedek mod')
@@ -210,7 +213,7 @@ def main():
                 f = f * np.clip(1 + (ratio - 1) * (n / (n + 6)) * 0.15, 0.92, 1.08)
             return em, em * rate * f, f
 
-    S = State(); bt = []; PRED = {}; XS = []; TG = defaultdict(list)
+    S = State(); bt = []; PRED = {}; PRED_BY_DATE = defaultdict(list); XS = []; TG = defaultdict(list)
     team_score_hist = defaultdict(list)
     def regulars(t):
         last = TG[t][-10:]; ids = set().union(*last) if last else set(); out_ = {}
@@ -235,8 +238,6 @@ def main():
             played_[r['team']].add(r['id'])
             game_totals[r['gid']][r['team']] += float(r['v'][0])
         for r in byd[d]:
-            t_pts = game_totals[r['gid']][r['team']]
-            o_pts = sum(v for k, v in game_totals[r['gid']].items() if k != r['team'])
             diff_est = 0.0
             th = team_score_hist[r['team']]; oh = team_score_hist[r['opp']]
             if th and oh:
@@ -248,7 +249,11 @@ def main():
                 if r['team'] == t: r['M'] = M_
         for r in byd[d]:
             o = S.predict(r['id'], r['pos'], r['opp'], r['home'], d)
-            if o: PRED[(nm(r['name']), d)] = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'], r['diff_est'])
+            if o:
+                key = (nm(r['name']), d)
+                entry = (o[1], r['v'], xval(r['id'], r['M']), r['gid'], r['team'], r['diff_est'], r['id'])
+                PRED[key] = entry
+                PRED_BY_DATE[nm(r['name'])].append((d, entry))
             if o and o[0] >= 15 and r['min'] >= 1:
                 last = [x for x in S.pl[r['id']]]
                 bt.append((d, o[1], r['v'], last, r['diff_est'])); XS.append(xval(r['id'], r['M']))
@@ -270,7 +275,44 @@ def main():
     sel = [(b, x) for b, x in zip(bt, XS) if b[0] >= cut and x >= 0.2]
     MATE = [len(sel), mae([(b[1], b[2]) for b, x in sel]), mae([(adj(b[1], x), b[2]) for b, x in sel])]
     bt = [(b[0], adj(b[1], x), b[2], b[3], b[4]) for b, x in zip(bt, XS)]
-    PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4], v[5]) for k, v in PRED.items()}
+    PRED = {k: (adj(v[0], v[2]), v[1], v[3], v[4], v[5], v[6]) for k, v in PRED.items()}
+
+    # Train blowout factor on d < cut only, apply on d >= cut only if MAE improves
+    train_high = [(b[1], b[2]) for b in bt if b[0] < cut and b[4] >= 7.0]
+    test_high = [(b[1], b[2]) for b in bt if b[0] >= cut and b[4] >= 7.0]
+    best_factor = 1.0
+    blowout_adj_applied = False
+    if train_high and test_high:
+        candidates = [round(0.90 + 0.01 * i, 2) for i in range(16)]
+        best_train_err = float('inf')
+        for fac in candidates:
+            err = float(np.mean([
+                0.5 * abs(float(mu[0]) * fac - float(y[0])) + 0.5 * abs(float(mu[[0, 1, 2]].sum()) * fac - float(y[[0, 1, 2]].sum()))
+                for mu, y in train_high
+            ]))
+            if err < best_train_err:
+                best_train_err = err
+                best_factor = fac
+        raw_test_err = float(np.mean([
+            0.5 * abs(float(mu[0]) - float(y[0])) + 0.5 * abs(float(mu[[0, 1, 2]].sum()) - float(y[[0, 1, 2]].sum()))
+            for mu, y in test_high
+        ]))
+        adj_test_err = float(np.mean([
+            0.5 * abs(float(mu[0]) * best_factor - float(y[0])) + 0.5 * abs(float(mu[[0, 1, 2]].sum()) * best_factor - float(y[[0, 1, 2]].sum()))
+            for mu, y in test_high
+        ]))
+        if adj_test_err < raw_test_err:
+            blowout_adj_applied = True
+            bt = [
+                (d_, (mu * best_factor if diff_e >= 7.0 else mu), y_, l_, diff_e)
+                for d_, mu, y_, l_, diff_e in bt
+            ]
+            PRED = {
+                k: ((v[0] * best_factor if v[5] >= 7.0 else v[0]), v[1], v[2], v[3], v[4], v[5], v[6])
+                for k, v in PRED.items()
+            }
+        else:
+            best_factor = 1.0
 
     def fit_k(mu, y):
         ex = np.sum((y - mu) ** 2 - mu)
@@ -314,6 +356,8 @@ def main():
         'pts_mae_normal': round(float(np.mean(pts_norm)), 4) if pts_norm else None,
         'pra_mae_high': round(float(np.mean(pra_high)), 4) if pra_high else None,
         'pra_mae_normal': round(float(np.mean(pra_norm)), 4) if pra_norm else None,
+        'blowout_factor': best_factor,
+        'blowout_adj_applied': blowout_adj_applied,
     }
 
     o = pd.DataFrame(obs, columns=['p', 'hit', 'm'])
@@ -392,8 +436,8 @@ def main():
         api_key = os.environ.get('ODDS_API_KEY', '').strip()
         if not api_key:
             ODDS_STATUS = 'model_only'; ODDS_WARNING = 'Çizgiler güncel değil (ODDS_API_KEY tanımlı değil).'
-        elif isinstance(prev_remaining, int) and prev_remaining <= 50:
-            ODDS_STATUS = 'model_only'; ODDS_WARNING = f'Kota koruma aktif (kalan {prev_remaining} istek <= 50); yedek API atlandı.'
+        elif isinstance(prev_remaining, int) and prev_remaining <= 150:
+            ODDS_STATUS = 'model_only'; ODDS_WARNING = f'Kota koruma aktif (kalan {prev_remaining} istek <= 150); yedek API atlandı.'
         else:
             try:
                 events_path = D + 'odds_events.json'
@@ -445,6 +489,29 @@ def main():
         a = float(str(a).replace('+', '')) if str(a).lower() != 'even' else 100
         return 1 + (a / 100 if a > 0 else 100 / -a)
 
+    def match_pred(player_key, date_str):
+        q = PRED.get((player_key, date_str))
+        if q:
+            return q
+        cand = PRED_BY_DATE.get(player_key, [])
+        if not cand:
+            return None
+        try:
+            target = dt.date.fromisoformat(date_str)
+        except Exception:
+            return None
+        best_entry = None
+        best_diff = 999
+        for d_cand, entry in cand:
+            try:
+                diff_days = abs((dt.date.fromisoformat(d_cand) - target).days)
+            except Exception:
+                continue
+            if diff_days <= 1 and diff_days < best_diff:
+                best_diff = diff_days
+                best_entry = entry
+        return best_entry
+
     BT = {t: [0, 0, 0.0] for t in (0, 0.05, 0.10, 0.20)}
     LINES = defaultdict(dict); H = []; W = 0.2; ALT = [0.0, 0.0, 0]; MBT = []; mbt_from = None
     clv_edges = []; lined_keys = set()
@@ -459,7 +526,7 @@ def main():
                 a_, b_ = 1 / o_, 1 / u_; return a_ / (a_ + b_)
             for r in pr.itertuples():
                 lined_keys.add((r.k, r.d, r.m))
-                q = PRED.get((r.k, r.d))
+                q = match_pred(r.k, r.d)
                 if not q: continue
                 mu, y = q[0], q[1]; ix = MK[r.m]; a_ = mu[ix].sum(); v_ = y[ix].sum(); cands = []
                 p_over_model = 1 - cdf(a_, K[r.m], int(math.floor(r.over_line)))
@@ -488,7 +555,7 @@ def main():
                     else: hi = md
                 return md
             for r in pr.itertuples():
-                q = PRED.get((r.k, r.d))
+                q = match_pred(r.k, r.d)
                 if not q or r.over_line != r.under_line or r.over_line % 1 == 0: continue
                 mu, y = q[0], q[1]; ix = MK[r.m]; po = fair(dec(r.over_odds), dec(r.under_odds))
                 H.append((r.d, r.m, float(r.over_line), po, mkt_mu(r.m, r.over_line, po), float(mu[ix].sum()), float(y[ix].sum())))
