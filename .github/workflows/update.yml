@@ -24,7 +24,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pandas numpy
-      - run: python build.py
+      - name: Run build
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: python build.py
       - run: mkdir site && cp index.html data.json site/
       - uses: actions/upload-pages-artifact@v4
         with:
